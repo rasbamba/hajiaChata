@@ -25,6 +25,11 @@ with db() as c:
  CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY, owner INTEGER REFERENCES users(id), mime TEXT, filename TEXT, size INTEGER);
  CREATE INDEX IF NOT EXISTS message_pair ON messages(sender,recipient,id);
  ''')
+with db() as c:
+ cols={r['name'] for r in c.execute('PRAGMA table_info(users)')}
+ if 'avatar_id' not in cols:c.execute('ALTER TABLE users ADD COLUMN avatar_id TEXT')
+ if 'about' not in cols:c.execute("ALTER TABLE users ADD COLUMN about TEXT NOT NULL DEFAULT ''")
+ c.execute('CREATE TABLE IF NOT EXISTS statuses(id INTEGER PRIMARY KEY, owner INTEGER REFERENCES users(id), body TEXT, media_id TEXT, created INTEGER)')
 def fail(code,msg): raise HTTPException(code,msg)
 def digest(s): return hashlib.sha256(s.encode()).hexdigest()
 def password(p,s=None):
@@ -32,7 +37,7 @@ def password(p,s=None):
 def user_for(token):
  if not token:return None
  with db() as c:
-  r=c.execute('SELECT users.id,username,name FROM sessions JOIN users ON users.id=sessions.uid WHERE token=? AND expires>?',(digest(token),int(time.time()))).fetchone()
+  r=c.execute('SELECT users.id,username,name,avatar_id,about FROM sessions JOIN users ON users.id=sessions.uid WHERE token=? AND expires>?',(digest(token),int(time.time()))).fetchone()
   return dict(r) if r else None
 def auth(req:Request):
  u=user_for(req.cookies.get('hajia_session')); return u or fail(401,'Please sign in')
@@ -99,7 +104,7 @@ def friends(a,b):
  with db() as c:return bool(c.execute("SELECT 1 FROM contacts WHERE state='accepted' AND ((a=? AND b=?) OR (a=? AND b=?))",(a,b,b,a)).fetchone())
 @app.get('/api/contacts')
 def contacts(u=Depends(auth)):
- with db() as c: rows=c.execute('''SELECT users.id,username,name,state, CASE WHEN contacts.a=? THEN 'outgoing' ELSE 'incoming' END direction FROM contacts JOIN users ON users.id=CASE WHEN contacts.a=? THEN contacts.b ELSE contacts.a END WHERE contacts.a=? OR contacts.b=? ORDER BY name''',(u['id'],)*4).fetchall()
+ with db() as c: rows=c.execute('''SELECT users.id,username,name,CASE WHEN state='accepted' THEN avatar_id END avatar_id,CASE WHEN state='accepted' THEN about END about,state, CASE WHEN contacts.a=? THEN 'outgoing' ELSE 'incoming' END direction FROM contacts JOIN users ON users.id=CASE WHEN contacts.a=? THEN contacts.b ELSE contacts.a END WHERE contacts.a=? OR contacts.b=? ORDER BY name''',(u['id'],)*4).fetchall()
  return [dict(r,online=bool(connections.get(r['id']))) for r in rows]
 class Contact(BaseModel):username:str
 @app.post('/api/contacts')
@@ -148,7 +153,11 @@ def media(mid:str,u=Depends(auth)):
  with db() as c:
   r=c.execute('SELECT * FROM media WHERE id=?',(mid,)).fetchone()
   if not r:fail(404,'Media not found')
-  if r['owner']!=u['id'] and not c.execute('SELECT 1 FROM messages WHERE media_id=? AND recipient=?',(mid,u['id'])).fetchone():fail(403,'Access denied')
+  if r['owner']!=u['id']:
+   shared=c.execute('SELECT 1 FROM messages WHERE media_id=? AND recipient=?',(mid,u['id'])).fetchone()
+   profile=c.execute('SELECT 1 FROM users WHERE id=? AND avatar_id=?',(r['owner'],mid)).fetchone()
+   status=c.execute('SELECT 1 FROM statuses WHERE owner=? AND media_id=? AND created>?',(r['owner'],mid,int(time.time())-86400)).fetchone()
+   if not shared and not ((profile or status) and friends(u['id'],r['owner'])):fail(403,'Access denied')
  return FileResponse(MEDIA/mid,media_type=r['mime'],headers={'Cache-Control':'private, no-store'})
 class Message(BaseModel):kind:str='text';body:str='';media_id:str|None=None
 @app.post('/api/messages/{peer}')
@@ -188,3 +197,42 @@ async def socket(ws:WebSocket):
   if not connections[uid]:connections.pop(uid,None)
 @app.get('/sw.js')
 def worker():return FileResponse(ROOT/'static/sw.js',media_type='application/javascript',headers={'Service-Worker-Allowed':'/'})
+
+class Profile(BaseModel):
+ name:str; about:str=''; avatar_id:str|None=None
+class Status(BaseModel):
+ body:str=''; media_id:str|None=None
+async def notify_friends(uid,typ):
+ with db() as c: peers=c.execute("SELECT CASE WHEN a=? THEN b ELSE a END peer FROM contacts WHERE state='accepted' AND (a=? OR b=?)",(uid,uid,uid)).fetchall()
+ for p in peers:await emit(p['peer'],{'type':typ})
+@app.put('/api/profile')
+async def profile(x:Profile,u=Depends(auth)):
+ throttle(('profile',u['id']),20)
+ if not 1<=len(x.name.strip())<=60 or len(x.about)>160:fail(400,'Invalid profile')
+ with db() as c:
+  if x.avatar_id:
+   m=c.execute('SELECT * FROM media WHERE id=? AND owner=?',(x.avatar_id,u['id'])).fetchone()
+   if not m or ALLOWED.get(m['mime'])!='image' or m['size']>5*1024*1024:fail(400,'Choose an image up to 5 MB')
+  c.execute('UPDATE users SET name=?,about=?,avatar_id=? WHERE id=?',(x.name.strip(),x.about.strip(),x.avatar_id,u['id']))
+ await notify_friends(u['id'],'contacts')
+ return dict(u,name=x.name.strip(),about=x.about.strip(),avatar_id=x.avatar_id)
+@app.get('/api/statuses')
+def statuses(u=Depends(auth)):
+ with db() as c:
+  rows=c.execute("""SELECT statuses.*, users.name,users.avatar_id,media.mime FROM statuses JOIN users ON users.id=statuses.owner LEFT JOIN media ON media.id=statuses.media_id WHERE created>? AND (statuses.owner=? OR EXISTS(SELECT 1 FROM contacts WHERE state='accepted' AND ((a=? AND b=statuses.owner) OR (b=? AND a=statuses.owner)))) ORDER BY statuses.created DESC,statuses.id DESC""",(int(time.time())-86400,u['id'],u['id'],u['id'])).fetchall()
+ return [dict(r) for r in rows]
+@app.post('/api/statuses')
+async def post_status(x:Status,u=Depends(auth)):
+ throttle(('status',u['id']),15)
+ if len(x.body)>1000 or not (x.body.strip() or x.media_id):fail(400,'Enter a status or choose media')
+ with db() as c:
+  if x.media_id:
+   m=c.execute('SELECT * FROM media WHERE id=? AND owner=?',(x.media_id,u['id'])).fetchone()
+   if not m or ALLOWED.get(m['mime']) not in ('image','video'):fail(400,'Invalid status media')
+  c.execute('INSERT INTO statuses(owner,body,media_id,created) VALUES(?,?,?,?)',(u['id'],x.body.strip(),x.media_id,int(time.time())))
+ await notify_friends(u['id'],'statuses');return {'ok':True}
+@app.delete('/api/statuses/{sid}')
+async def delete_status(sid:int,u=Depends(auth)):
+ with db() as c:
+  if not c.execute('DELETE FROM statuses WHERE id=? AND owner=?',(sid,u['id'])).rowcount:fail(404,'Status not found')
+ await notify_friends(u['id'],'statuses');return {'ok':True}
