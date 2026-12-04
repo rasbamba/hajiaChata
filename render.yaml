@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: hajiachat
+    runtime: docker
+    plan: starter
+    disk:
+      name: chat-data
+      mountPath: /data
+      sizeGB: 5
+    envVars:
+      - key: INVITE_CODE
+        generateValue: true
+      - key: SECURE_COOKIE
+        value: '1'
+      - key: APP_ORIGIN
+        sync: false
+      - key: TURN_URL
+        sync: false
+      - key: TURN_SECRET
+        sync: false
